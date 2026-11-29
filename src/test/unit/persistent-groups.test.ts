@@ -4,6 +4,7 @@ import { anchorRuleId } from '@/util/group-anchor'
 import { registerPersistentGroups } from '@/util/persistent-groups'
 import { newManualGroup, toRules } from '@/util/once-settings'
 import type { GroupConfiguration } from '@/util/types'
+import { colors } from '@/util/resources'
 
 function event() {
   const listeners = new Set<(...args: any[]) => void>()
@@ -1438,4 +1439,190 @@ it('starts persistent groups normally after a full browser restart clears the ol
   expect(current.groups).toHaveLength(1)
   expect(current.groups[0]!.windowId).toBe(2)
   expect(current.api.tabs.create).toHaveBeenCalledTimes(2)
+})
+
+it.each(colors)(
+  'combines reopened %s copies in a secondary window while retaining the main group',
+  async color => {
+    current = harness(toRules([{ ...newManualGroup(), color }]))
+    const { manager } = current.start()
+    await manager.reconcile()
+    const home = current.groups[0]!
+    current.addGroup(71, { windowId: 2, color, collapsed: true })
+    current.addGroup(72, { windowId: 2, color })
+    current.put(81, {
+      groupId: 71,
+      windowId: 2,
+      url: 'https://example.com/first-copy',
+    })
+    const reopened = current.put(82, {
+      groupId: 72,
+      windowId: 2,
+      url: 'https://example.com/second-copy',
+    })
+    current.api.tabGroups.onCreated.emit(current.groups[2])
+    current.api.tabs.onCreated.emit(reopened)
+    await vi.advanceTimersByTimeAsync(500)
+    await manager.idle()
+    expect(current.groups).toHaveLength(2)
+    expect(current.groups.find(group => group.windowId === 1)?.id).toBe(home.id)
+    expect(current.groups.find(group => group.windowId === 2)).toMatchObject({
+      id: 71,
+      color,
+      collapsed: true,
+    })
+    expect(current.tabs.get(81)).toMatchObject({
+      groupId: 71,
+      windowId: 2,
+      url: 'https://example.com/first-copy',
+    })
+    expect(current.tabs.get(82)).toMatchObject({
+      groupId: 71,
+      windowId: 2,
+      url: 'https://example.com/second-copy',
+    })
+    expect(
+      current.stored[`group-once:target:${current.rules[0]!.id}:normal`],
+    ).toMatchObject({ groupId: home.id, windowId: 1 })
+    expect(current.api.tabs.create).toHaveBeenCalledTimes(1)
+    expect(current.api.tabs.move).not.toHaveBeenCalled()
+    expect(current.api.windows.update).not.toHaveBeenCalled()
+  },
+)
+
+it('combines copies opened one after another across worker wake-up without changing the main fingerprint', async () => {
+  current = harness()
+  let { manager, router } = current.start()
+  await manager.reconcile()
+  const home = current.groups[0]!
+  current.put(50, { groupId: home.id, url: 'https://example.com/main' })
+  await manager.reconcile()
+  const memory = structuredClone(current.localStored)
+  const url = current.api.runtime.getURL(
+    `group-anchor.html?group=${current.rules[0]!.id}`,
+  )
+  for (const id of [71, 72]) {
+    current.addGroup(id, { windowId: 2 })
+    current.put(id, { groupId: id, windowId: 2, url })
+    current.put(id + 10, {
+      groupId: id,
+      windowId: 2,
+      url: `https://example.com/copy-${id}`,
+    })
+  }
+  current.api.tabGroups.onCreated.emit(current.groups[2])
+  await vi.advanceTimersByTimeAsync(500)
+  await manager.idle()
+  expect(current.groups).toHaveLength(2)
+  expect(current.tabs.has(71)).toBe(false)
+  expect(current.tabs.has(72)).toBe(false)
+  manager.dispose()
+  router.dispose()
+  ;({ manager, router } = current.start())
+  await router.ready
+  const third = current.addGroup(73, { windowId: 2 })
+  current.put(73, { groupId: 73, windowId: 2, url })
+  current.put(83, { groupId: 73, windowId: 2, url: 'https://example.com/copy-73' })
+  current.api.tabGroups.onCreated.emit(third)
+  await vi.advanceTimersByTimeAsync(500)
+  await manager.idle()
+  expect(current.groups).toHaveLength(2)
+  for (const id of [81, 82, 83])
+    expect(current.tabs.get(id)).toMatchObject({ groupId: 71, windowId: 2 })
+  expect(current.tabs.get(50)).toMatchObject({ groupId: home.id, windowId: 1 })
+  expect(current.localStored).toEqual(memory)
+  expect(
+    current.stored[`group-once:target:${current.rules[0]!.id}:normal`],
+  ).toMatchObject({ groupId: home.id, windowId: 1 })
+  expect(current.api.tabs.create).toHaveBeenCalledTimes(1)
+})
+
+it('combines opened copies after their original owner closes without reopening or rebinding it', async () => {
+  current = harness()
+  const { manager } = current.start()
+  await manager.reconcile()
+  current.closeWindow(1)
+  for (const id of [71, 72]) {
+    current.addGroup(id, { windowId: 2 })
+    current.put(id + 10, { groupId: id, windowId: 2 })
+  }
+  current.api.tabGroups.onCreated.emit(current.groups[1])
+  await vi.advanceTimersByTimeAsync(500)
+  await manager.idle()
+  expect(current.groups).toHaveLength(1)
+  expect(current.groups[0]).toMatchObject({ id: 71, windowId: 2 })
+  expect([...current.tabs.values()]).toMatchObject([
+    { groupId: 71, windowId: 2 },
+    { groupId: 71, windowId: 2 },
+  ])
+  expect(current.api.tabs.create).toHaveBeenCalledTimes(1)
+  expect(
+    current.stored[`group-once:target:${current.rules[0]!.id}:normal`],
+  ).toMatchObject({ windowId: 1 })
+})
+
+it('keeps one placeholder when empty saved copies are reopened outside the owner window', async () => {
+  current = harness()
+  const { manager } = current.start()
+  await manager.reconcile()
+  const url = current.api.runtime.getURL(
+    `group-anchor.html?group=${current.rules[0]!.id}`,
+  )
+  for (const id of [71, 72, 73]) {
+    current.addGroup(id, { windowId: 2 })
+    current.put(id, { groupId: id, windowId: 2, url })
+  }
+  await manager.reconcile()
+  expect(current.groups).toHaveLength(2)
+  expect([...current.tabs.values()].filter(tab => tab.windowId === 2)).toMatchObject(
+    [{ id: 71, groupId: 71, url }],
+  )
+  expect(current.api.tabs.create).toHaveBeenCalledTimes(1)
+})
+
+it('combines existing copies independently in multiple private windows without copying the main private group', async () => {
+  current = harness()
+  const { manager } = current.start()
+  await manager.reconcile()
+  await manager.open(current.rules[0]!.id, 3)
+  const home = current.groups.find(group => group.windowId === 3)!
+  current.windows.push({ id: 4, type: 'normal', incognito: true })
+  for (const id of [71, 72]) {
+    current.addGroup(id, { windowId: 4 })
+    current.put(id + 10, { groupId: id, windowId: 4, incognito: true })
+  }
+  await manager.reconcile()
+  expect(current.groups).toHaveLength(3)
+  expect(current.groups.find(group => group.windowId === 3)?.id).toBe(home.id)
+  expect(current.groups.find(group => group.windowId === 4)?.id).toBe(71)
+  expect(current.tabs.get(81)).toMatchObject({
+    groupId: 71,
+    windowId: 4,
+    incognito: true,
+  })
+  expect(current.tabs.get(82)).toMatchObject({
+    groupId: 71,
+    windowId: 4,
+    incognito: true,
+  })
+  expect(current.api.storage.local.set).not.toHaveBeenCalled()
+  expect(
+    current.stored[`group-once:target:${current.rules[0]!.id}:private`],
+  ).toMatchObject({ groupId: home.id, windowId: 3 })
+  expect(current.api.tabs.create).toHaveBeenCalledTimes(2)
+})
+
+it('preserves the bound populated target instead of choosing a reopened copy with a lower native ID', async () => {
+  current = harness()
+  const { manager } = current.start()
+  await manager.reconcile()
+  const home = current.groups[0]!
+  current.put(50, { groupId: home.id })
+  await manager.reconcile()
+  current.addGroup(71)
+  current.put(81, { groupId: 71 })
+  await manager.reconcile()
+  expect(current.groups).toHaveLength(1)
+  expect(current.groups[0]!.id).toBe(home.id)
+  expect(current.tabs.get(81)?.groupId).toBe(home.id)
 })
