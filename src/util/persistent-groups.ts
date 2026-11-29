@@ -9,6 +9,7 @@ type Router = Pick<
   | 'findTarget'
   | 'bindTarget'
   | 'boundWindow'
+  | 'boundGroup'
   | 'startupDelay'
   | 'withGroupLock'
   | 'rememberMembers'
@@ -459,13 +460,59 @@ export function registerPersistentGroups(
         windows.find(window => window.focused && !window.incognito) ??
         windows.find(window => !window.incognito)
       for (const rule of rules) {
+        // Saved copies may be reopened in any window, even while the main
+        // destination is elsewhere or closed. Merge only existing local copies;
+        // this pass must neither create groups nor transfer the saved binding.
+        const deferred = new Set<number>()
+        const [groups, members] = await Promise.all([
+          api.tabGroups.query({}),
+          api.tabs.query({}),
+        ])
+        for (const window of windows) {
+          if (closingWindows.has(window.id!)) continue
+          const candidates = router.matchingColorGroups(
+            rule,
+            { windowId: window.id!, color: rule.color },
+            { groups, tabs: members },
+          )
+          if (candidates.length < 2) continue
+          try {
+            const target =
+              candidates.find(
+                group => group.id === router.boundGroup(rule.id, window.incognito),
+              ) ?? candidates[0]!
+            const merged = await mergeMatchingColorGroups(
+              rule,
+              target,
+              { groups, tabs: members },
+              true,
+            )
+            if (!merged) {
+              deferred.add(window.id!)
+              continue
+            }
+            await removeRedundantPlaceholders(
+              rule,
+              merged.group,
+              merged.tabs.filter(
+                tab =>
+                  tab.windowId === window.id &&
+                  tab.incognito === window.incognito &&
+                  anchorRuleId(tab.pendingUrl || tab.url || '', base) === rule.id,
+              ),
+            )
+          } catch (error) {
+            deferred.add(window.id!)
+            report(error)
+          }
+        }
         const home =
           windows.find(
             window =>
               !window.incognito && window.id === router.boundWindow(rule.id, false),
           ) ?? normal
         try {
-          if (home) await ensure(rule, home, false, true)
+          if (home && !deferred.has(home.id!)) await ensure(rule, home, false, true)
         } catch (error) {
           report(error)
         }
@@ -482,7 +529,7 @@ export function registerPersistentGroups(
             window.id ===
               (privateAnchor?.windowId ?? router.boundWindow(rule.id, true)),
         )
-        if (privateWindow) {
+        if (privateWindow && !deferred.has(privateWindow.id!)) {
           try {
             await ensure(rule, privateWindow, false, true)
           } catch (error) {

@@ -666,6 +666,9 @@ export function registerOnceRouter(
     boundWindow: (id: string, incognito: boolean) =>
       bindings.get(`${TARGET_PREFIX}${id}:${incognito ? 'private' : 'normal'}`)
         ?.windowId,
+    boundGroup: (id: string, incognito: boolean) =>
+      bindings.get(`${TARGET_PREFIX}${id}:${incognito ? 'private' : 'normal'}`)
+        ?.groupId,
     startupDelay: () => Math.max(0, restoreUntil - Date.now() + 1),
     withGroupLock,
     // Disposal retains session records, just as service-worker sleep does.
